@@ -29,7 +29,7 @@ void OnMumbleIdentityUpdated(void* aEventArgs);
 void OnAddonLoaded(void* aEventArgs);
 void OnAddonUnloaded(void* aEventArgs);
 void AddonRender();
-void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera);
+void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera, const Mumble::Data* aFrameMumble);
 void OnMoment(const good_render::Moment* aMoment);
 void AddonOptions();
 void AddonShortcut();
@@ -50,7 +50,8 @@ bool sortedIndicatorsNeedsUpdate = true;
 
 /* GW2 Good Render, when it runs, calls its subscribers at points inside the game's frame. Drawn at the one inside the
  * game's UI, the indicators sit over the world, nameplates and HUD but under the game's windows, instead of over
- * everything as Nexus's render callback draws them. A frame that brings no moment is drawn through Nexus as before. */
+ * everything as Nexus's render callback draws them. A frame that brings no moment is drawn through Nexus as before.
+ * The moment carries that frame's camera and a copy of MumbleLink. The live link can already be the next frame. */
 // The service's shared block, and our slot in it.
 good_render::Link GoodRender;
 good_render::Slot* GoodRenderSlot = nullptr;
@@ -237,11 +238,6 @@ bool DepthOK(float& aDepth)
 
 void DrawCircle(ProjectionData aProjection, ImDrawList* aDrawList, ImColor aColor, float aRadius, float aVOffset, float aArc, float aThickness, bool aShaded = true, bool aShowFlanks = false)
 {
-	float fRot = atan2f(RTDATA ? RTDATA->CameraFacing[0] : MumbleLink->CameraFront.X, RTDATA ? RTDATA->CameraFacing[2] : MumbleLink->CameraFront.Z) * 180.0f / 3.14159f;
-	float camRot = fRot;
-	if (camRot < 0.0f) { camRot += 360.0f; }
-	if (camRot == 0.0f) { camRot = 360.0f; }
-
 	// convert inches to meters
 	aRadius *= 2.54f / 100.0f;
 	aVOffset *= 2.54f / 100.0f;
@@ -528,7 +524,7 @@ void OnMoment(const good_render::Moment* aMoment)
 {
 	if (aMoment->moment != good_render::MOMENT_BEFORE_WINDOWS) { return; }
 
-	DrawIndicators(aMoment->draw_list, aMoment->camera);
+	DrawIndicators(aMoment->draw_list, aMoment->camera, aMoment->mumble_link);
 	DrawnInMoment = true;
 }
 
@@ -539,37 +535,40 @@ void AddonRender()
 		DrawnInMoment = false;
 		return;
 	}
-	DrawIndicators(ImGui::GetBackgroundDrawList(), nullptr);
+	DrawIndicators(ImGui::GetBackgroundDrawList(), nullptr, nullptr);
 }
 
-/* aCamera is the camera the frame was drawn with, when drawing at a GW2 Good Render moment; MumbleLink read now is a frame ahead of it. */
-void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera)
+/* aCamera and aFrameMumble are the frame Good Render drew. Both are null on the Nexus path, which then reads RTAPI or the live link. */
+void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera, const Mumble::Data* aFrameMumble)
 {
-	if (!NexusLink || !MumbleLink || !MumbleIdentity || MumbleLink->Context.IsMapOpen || !NexusLink->IsGameplay) { return; }
+	const Mumble::Data* mumble = aFrameMumble ? aFrameMumble : MumbleLink;
+	if (!NexusLink || !mumble || !MumbleIdentity || mumble->Context.IsMapOpen || !NexusLink->IsGameplay) { return; }
 
 	if (!Settings::IsVisible) { return; }
 
-	if (!RTDATA || RTDATA->GameBuild == 0)
+	/* The moment's copy is already the drawn frame, so it is not averaged and RTAPI is not mixed in: both are live, a frame ahead of it. */
+	if (!aFrameMumble && (!RTDATA || RTDATA->GameBuild == 0))
 	{
 		RTDATA = nullptr;
-		av_interp.push_back(MumbleLink->AvatarPosition);
-		avf_interp.push_back(MumbleLink->AvatarFront);
+		av_interp.push_back(mumble->AvatarPosition);
+		avf_interp.push_back(mumble->AvatarFront);
 		if (av_interp.size() < 15) { return; }
 		av_interp.erase(av_interp.begin());
 		avf_interp.erase(avf_interp.begin());
 	}
 
+	const bool liveCamera = !aCamera && !aFrameMumble && RTDATA;
 	dx::XMVECTOR camPos = aCamera
 		? dx::XMVECTOR{ aCamera->position[0], aCamera->position[1], aCamera->position[2] }
-		: RTDATA
+		: liveCamera
 		? dx::XMVECTOR{ RTDATA->CameraPosition[0], RTDATA->CameraPosition[1], RTDATA->CameraPosition[2] }
-		: dx::XMVECTOR{ MumbleLink->CameraPosition.X, MumbleLink->CameraPosition.Y, MumbleLink->CameraPosition.Z };
+		: dx::XMVECTOR{ mumble->CameraPosition.X, mumble->CameraPosition.Y, mumble->CameraPosition.Z };
 
 	dx::XMVECTOR lookAtPosition = dx::XMVectorAdd(camPos, aCamera
 		? dx::XMVECTOR{ aCamera->front[0], aCamera->front[1], aCamera->front[2] }
-		: RTDATA
+		: liveCamera
 		? dx::XMVECTOR{ RTDATA->CameraFacing[0], RTDATA->CameraFacing[1], RTDATA->CameraFacing[2] }
-		: dx::XMVECTOR{ MumbleLink->CameraFront.X, MumbleLink->CameraFront.Y, MumbleLink->CameraFront.Z });
+		: dx::XMVECTOR{ mumble->CameraFront.X, mumble->CameraFront.Y, mumble->CameraFront.Z });
 
 	/* The service's view is built without camPos + front, which loses precision far from the map's origin. */
 	dx::XMMATRIX viewMatrix = aCamera
@@ -579,12 +578,12 @@ void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera)
 	/* Our own planes, which DepthOK() is written against. The service's aspect is the scene's, which is not the window's below the monitor's resolution. */
 	dx::XMMATRIX projectionMatrix = aCamera
 		? dx::XMMatrixPerspectiveFovLH(aCamera->fov, aCamera->aspect, 1.0f, 10000.0f)
-		: dx::XMMatrixPerspectiveFovLH(RTDATA ? RTDATA->CameraFOV : MumbleIdentity->FOV, (float)NexusLink->Width / (float)NexusLink->Height, 1.0f, 10000.0f);
+		: dx::XMMatrixPerspectiveFovLH(liveCamera ? RTDATA->CameraFOV : MumbleIdentity->FOV, (float)NexusLink->Width / (float)NexusLink->Height, 1.0f, 10000.0f);
 
 	ProjectionData projectionCtx
 	{
-		RTDATA ? Vector3{ RTDATA->CharacterPosition[0], RTDATA->CharacterPosition[1], RTDATA->CharacterPosition[2] } : Average(av_interp),
-		RTDATA ? Vector3{ RTDATA->CharacterFacing[0], RTDATA->CharacterFacing[1], RTDATA->CharacterFacing[2] } : Average(avf_interp),
+		aFrameMumble ? aFrameMumble->AvatarPosition : RTDATA ? Vector3{ RTDATA->CharacterPosition[0], RTDATA->CharacterPosition[1], RTDATA->CharacterPosition[2] } : Average(av_interp),
+		aFrameMumble ? aFrameMumble->AvatarFront : RTDATA ? Vector3{ RTDATA->CharacterFacing[0], RTDATA->CharacterFacing[1], RTDATA->CharacterFacing[2] } : Average(avf_interp),
 
 		camPos,
 		lookAtPosition,
@@ -596,10 +595,10 @@ void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera)
 
 	ImDrawList* dl = aDrawList;
 
-	if (Settings::IsHitboxVisible && (!Settings::InCombatOnly || Settings::AlwaysShowHitbox || MumbleLink->Context.IsInCombat))
+	if (Settings::IsHitboxVisible && (!Settings::InCombatOnly || Settings::AlwaysShowHitbox || mumble->Context.IsInCombat))
 	{
 		float radius = 24.0f; // normal player
-		switch (MumbleLink->Context.MountIndex)
+		switch (mumble->Context.MountIndex)
 		{
 		case Mumble::EMountIndex::Raptor:
 		case Mumble::EMountIndex::Griffon:
@@ -628,7 +627,7 @@ void DrawIndicators(ImDrawList* aDrawList, const good_render::Camera* aCamera)
 		DrawCircle(projectionCtx, dl, Settings::HitboxRGBA, radius, 0, 360, 1, true, true);
 	}
 
-	if (Settings::InCombatOnly && !MumbleLink->Context.IsInCombat) { return; }
+	if (Settings::InCombatOnly && !mumble->Context.IsInCombat) { return; }
 
 	for (RangeIndicator& ri : Settings::RangeIndicators)
 	{
